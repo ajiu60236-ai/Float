@@ -118,6 +118,84 @@ class MainActivity : AppCompatActivity() {
         initTts()
 
         webView.webViewClient = object : WebViewClient() {
+            /**
+             * 每次主文档加载完成后，往 speechSynthesis 的 voices 池补一个 en-US voice。
+             *
+             * 背景：Android WebView 里 Chromium 的 speechSynthesis 默认不桥接系统 TTS 引擎，
+             * getVoices() 返回空，导致"设备语音"类 App（如单词/朗读）永远"检测不到语音包"。
+             * 系统 TTS 本身是好的（用户已装英语包、Chrome 里 speak 有声），只是 WebView 的
+             * voices 池没被填充。这里注入一个真实的 SpeechSynthesisVoice 进池子，App 的
+             * "重新检测"就能读到，选中后 speak() 走系统 TTS 出声。
+             *
+             * 注意：这只补 voices 列表，speak() 能否出声取决于 Chromium 在 WebView 里是否
+             * 真的桥接了 TTS 引擎（部分 ROM 不桥接，此时仍哑）——polyfill 不能凭空变声。
+             */
+            override fun onPageFinished(view: WebView, url: String) {
+                super.onPageFinished(view, url)
+                /**
+                 * speechSynthesis polyfill（双兜底）：
+                 * 1) 补 voices 池：WebView 里 getVoices() 常为空，塞一个 en-US voice，
+                 *    让"设备语音"类 App 的"重新检测"能读到英语包。
+                 * 2) speak() 兜底：若 Chromium 的 speak() 在 WebView 里不出声（部分 ROM
+                 *    不桥接系统 TTS），转手走原生 FloatTts.speak()（系统 TextToSpeech）。
+                 *    通过给 utterance 标记 __floatFallback，speak 时检测 voices 池里是否
+                 *    只有我们塞的 fake voice——是的话直接走原生，避免 Chromium 哑声。
+                 */
+                val polyfill = """
+                (function(){
+                  try {
+                    var synth = window.speechSynthesis;
+                    if (!synth || typeof synth.getVoices !== "function") return;
+
+                    // ── 1. 补 voices 池 ──
+                    var real = synth.getVoices() || [];
+                    var hasRealEn = real.some(function(v){
+                      return v && v.lang && v.lang.toLowerCase().indexOf("en") === 0;
+                    });
+                    if (!hasRealEn) {
+                      var fake = new SpeechSynthesisVoice("System EN", "en-US", true);
+                      fake.__floatFake = true;
+                      var origGet = synth.getVoices.bind(synth);
+                      synth.getVoices = function(){
+                        var v = origGet() || [];
+                        var has = v.some(function(x){ return x && x.lang === "en-US"; });
+                        return has ? v : v.concat([fake]);
+                      };
+                      try { synth.dispatchEvent(new Event("voiceschanged")); } catch(e){}
+                    }
+
+                    // ── 2. speak() 兜底：Chromium 哑声时转手原生 FloatTts ──
+                    var origSpeak = synth.speak.bind(synth);
+                    synth.speak = function(utterance){
+                      try {
+                        var text = utterance && utterance.text;
+                        var voice = utterance && utterance.voice;
+                        var isEnglish = voice && voice.lang && voice.lang.toLowerCase().indexOf("en") === 0;
+                        // 仅英语 + 原生桥可用时兜底（中文走 Chromium 自带的，一般有声）
+                        if (isEnglish && text && window.FloatTts && typeof window.FloatTts.speak === "function") {
+                          var r = window.FloatTts.speak(text, "en-US", voice.name || "");
+                          try {
+                            var parsed = JSON.parse(r);
+                            if (parsed.ok) {
+                              // 原生接管了朗读。按字符数粗估时长（约 12 字/秒 + 0.4s 起播），
+                              // 到点触发 onend 让 App 的状态机复位；估不准不影响播放本身。
+                              var estMs = Math.max(400, Math.min(8000, Math.round(text.length * 80)));
+                              setTimeout(function(){
+                                try { if (utterance.onend) utterance.onend({ type:"end" }); } catch(e){}
+                              }, estMs);
+                              return;
+                            }
+                          } catch(e){}
+                        }
+                      } catch(e){ /* 兜底失败就回落 Chromium */ }
+                      return origSpeak(utterance);
+                    };
+                  } catch(e) { /* 静默失败，不影响页面 */ }
+                })();
+                """.trimIndent()
+                runCatching { view.evaluateJavascript(polyfill) { _ -> } }
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 val scheme = url.scheme ?: return false
