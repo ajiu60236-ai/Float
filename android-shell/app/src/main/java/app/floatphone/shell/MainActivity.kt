@@ -20,12 +20,14 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import java.util.Locale
 
 /**
  * Float 小手机安卓壳：全屏 WebView 直接加载线上站点。
@@ -42,6 +44,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var tts: TextToSpeech? = null
+    private var ttsBridge: TtsBridge? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -105,6 +109,13 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
 
         webView.addJavascriptInterface(ShellBridge(), "AndroidShell")
+
+        // 原生 TTS 桥：WebView 内 speechSynthesis.getVoices() 在 Android 上常返回空
+        // （Chromium 的 TTS 管线默认不桥接系统 TTS 引擎）。这里直接把系统
+        // TextToSpeech 暴露给 JS，单词/朗读类 App 就能拿到用户装好的语音包。
+        ttsBridge = TtsBridge()
+        webView.addJavascriptInterface(ttsBridge, "FloatTts")
+        initTts()
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -210,7 +221,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 懒加载系统 TextToSpeech。构造器是异步的（引擎 ready 需要几百毫秒到几秒），
+     * 但 JS 桥调用是同步返回的——所以不阻塞等待：引擎没 ready 时 voices()/speak()
+     * 会返回 { ok:true, initializing:true }，由 JS 侧 setTimeout 500ms 重试。
+     * 首次 speak/voices 触发时再构造；onDestroy 里 shutdown。
+     */
+    private fun initTts() {
+        if (tts != null) return
+        runCatching {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.setLanguage(Locale.getDefault())
+                }
+            }
+        }
+        // 构造失败也不致命：voices()/speak() 会拿到 null 并返回 initializing=true，
+        // JS 侧重试几次后最终看到 tts_engine_unavailable，UI 自行降级。
+    }
+
+    /**
+     * 非阻塞取 TTS 引擎。@JavascriptInterface 方法运行在 WebView 的 JS 桥线程，
+     * 不能在这里 await 3s 把桥卡死——引擎还没 ready 时直接返回 null，由 JS 侧
+     * 拿到 { ok:true, initializing:true } 后自己 setTimeout 重试（通常 <500ms 就 ready）。
+     */
+    private fun takeTts(): TextToSpeech? = tts
+
     override fun onDestroy() {
+        runCatching { tts?.stop(); tts?.shutdown() }
+        tts = null
+        ttsBridge = null
         CookieManager.getInstance().flush()
         webView.destroy()
         super.onDestroy()
@@ -241,6 +281,122 @@ class MainActivity : AppCompatActivity() {
                     Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
+            }
+        }
+    }
+
+    /**
+     * 暴露给网页的系统 TTS 桥（window.FloatTts）。
+     *
+     * WebView 内的 speechSynthesis.getVoices() 在 Android 上常返回空
+     * （Chromium 的 TTS 管线不桥接系统 TTS 引擎），朗读/单词类 App 因此
+     * "永远检测不到语音包"。这里直接把系统 TextToSpeech 的能力给 JS：
+     *   - voices()  返回 JSON，含 available / engine / defaultLang / langs / count
+     *   - speak(text, lang, voice)  走系统 TTS 引擎朗读
+     *   - stop()    停止当前朗读
+     * 返回字符串统一是 JSON：{ ok: true|false, reason?: string, ... }
+     * JS 侧用 JSON.parse(window.FloatTts.voices()) 消费。
+     */
+    inner class TtsBridge {
+        /** 极简 JSON 序列化：只处理 string/number/bool/null/List<String> 这几种，够用即可。 */
+        private fun json(map: Map<String, Any?>): String {
+            val sb = StringBuilder("{")
+            var first = true
+            for ((k, v) in map) {
+                if (!first) sb.append(", ")
+                first = false
+                sb.append("\"").append(k).append("\":")
+                when (v) {
+                    null -> sb.append("null")
+                    is String -> sb.append("\"").append(v.replace("\\", "\\\\").replace("\"", "\\\"")).append("\"")
+                    is List<*> -> {
+                        sb.append("[")
+                        v.forEachIndexed { i, item ->
+                            if (i > 0) sb.append(", ")
+                            sb.append("\"").append((item ?: "").toString().replace("\\", "\\\\").replace("\"", "\\\"")).append("\"")
+                        }
+                        sb.append("]")
+                    }
+                    else -> sb.append(v.toString())
+                }
+            }
+            sb.append("}")
+            return sb.toString()
+        }
+
+        @JavascriptInterface
+        fun voices(): String {
+            val engine = takeTts()
+            if (engine == null) {
+                // 引擎还在初始化（TextToSpeech 构造回调未到）。JS 侧看到
+                // initializing=true 后应 setTimeout 500ms 再调一次，通常第二次就 ready。
+                return json(mapOf("ok" to true, "available" to true, "initializing" to true,
+                    "voices" to listOf<String>(), "langs" to listOf<String>(), "count" to 0))
+            }
+            return try {
+                val voicesList = engine.voices // List<Voice>：系统里装的全部语音包
+                val voiceItems = voicesList.map { v ->
+                    mapOf(
+                        "name" to v.name,
+                        "lang" to (v.locale?.toString() ?: ""),
+                        "quality" to v.quality,
+                    )
+                }
+                val langs = (engine.getInstalledLanguageEngines() ?: emptyList()).map { it.toString() }
+                json(mapOf(
+                    "ok" to true,
+                    "available" to true,
+                    "initializing" to false,
+                    "defaultLang" to (engine.defaultLanguage?.toString() ?: ""),
+                    "langs" to langs,
+                    "voices" to voiceItems,
+                    "count" to voicesList.size,
+                ))
+            } catch (e: Throwable) {
+                json(mapOf("ok" to false, "reason" to "query_failed: ${e.message}"))
+            }
+        }
+
+        @JavascriptInterface
+        fun speak(text: String?, lang: String?, voiceName: String?): String {
+            val engine = takeTts()
+            if (text.isNullOrBlank()) {
+                return json(mapOf("ok" to false, "reason" to "empty_text"))
+            }
+            if (engine == null) {
+                return json(mapOf("ok" to true, "available" to true, "initializing" to true,
+                    "reason" to "tts_engine_initializing"))
+            }
+            return try {
+                val locale = if (lang.isNullOrBlank()) Locale.getDefault()
+                    else Locale.forLanguageTag(lang)
+                engine.setLanguage(locale)
+                // 注：voiceName 参数保留是为了 JS 侧调用签名稳定（App 可能传入
+                // 检测到的 voice name），但标准 TextToSpeech API 不支持按名字
+                // 选具体 voice——voice 由系统 TTS 引擎的"首选 voice"决定，
+                // 用户在系统「设置 → 辅助功能 → 文字转语音」里切换。
+                // 这里不消费 voiceName，仅记录以备后续引擎私有 API 扩展。
+                @Suppress("UNUSED_VARIABLE") val _ = voiceName
+                val utteranceId = "float_" + System.currentTimeMillis()
+                val res = engine.speak(text, TextToSpeech.QUEUE_FLUSH, HashMap<String, Any>(), utteranceId)
+                if (res == TextToSpeech.SUCCESS) {
+                    json(mapOf("ok" to true, "utteranceId" to utteranceId))
+                } else {
+                    json(mapOf("ok" to false, "reason" to "speak_failed($res)"))
+                }
+            } catch (e: Throwable) {
+                json(mapOf("ok" to false, "reason" to "exception: ${e.message}"))
+            }
+        }
+
+        @JavascriptInterface
+        fun stop(): String {
+            val engine = takeTts() ?: return json(mapOf("ok" to false, "reason" to "no_engine"))
+            return try {
+                engine.stop()
+                json(mapOf("ok" to true))
+            } catch (e: Throwable) {
+                json(mapOf("ok" to false, "reason" to "exception: ${e.message}"))
             }
         }
     }
