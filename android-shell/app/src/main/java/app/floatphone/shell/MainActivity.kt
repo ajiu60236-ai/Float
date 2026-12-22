@@ -164,16 +164,27 @@ class MainActivity : AppCompatActivity() {
                       try { synth.dispatchEvent(new Event("voiceschanged")); } catch(e){}
                     }
 
-                    // ── 2. speak() 兜底：Chromium 哑声时转手原生 FloatTts ──
+                    // ── 2. speak() 兜底：英语文本一律转手原生 FloatTts ──
+                    // 关键：不再依赖 utterance.voice。App 音色选"跟随系统默认"时
+                    // utterance.voice 是 undefined，旧逻辑判 isEnglish 失败就漏兜底。
+                    // 改用正则判文本是否以拉丁字母为主（英语/单词场景），命中即走原生。
                     var origSpeak = synth.speak.bind(synth);
                     synth.speak = function(utterance){
                       try {
                         var text = utterance && utterance.text;
                         var voice = utterance && utterance.voice;
-                        var isEnglish = voice && voice.lang && voice.lang.toLowerCase().indexOf("en") === 0;
-                        // 仅英语 + 原生桥可用时兜底（中文走 Chromium 自带的，一般有声）
-                        if (isEnglish && text && window.FloatTts && typeof window.FloatTts.speak === "function") {
-                          var r = window.FloatTts.speak(text, "en-US", voice.name || "");
+                        var lang = (voice && voice.lang) || (utterance && utterance.lang) || "";
+                        var isEnglishLang = lang.toLowerCase().indexOf("en") === 0;
+                        // 文本以拉丁字母为主（>=70% 非空白字符是 a-z）判定为英语内容
+                        var isEnglishText = false;
+                        if (text) {
+                          var m = text.match(/[a-zA-Z]/g);
+                          var nb = text.replace(/\s/g, "");
+                          if (nb.length >= 2 && m && m.length / nb.length >= 0.7) isEnglishText = true;
+                        }
+                        // 英语（按 voice.lang 或按文本内容）+ 原生桥可用 → 兜底
+                        if ((isEnglishLang || isEnglishText) && text && window.FloatTts && typeof window.FloatTts.speak === "function") {
+                          var r = window.FloatTts.speak(text, "en-US", voice ? (voice.name || "") : "");
                           try {
                             var parsed = JSON.parse(r);
                             if (parsed.ok) {
